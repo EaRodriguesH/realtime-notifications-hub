@@ -19,9 +19,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Manages SSE connections with gapless Last-Event-ID resume and bounded per-connection backpressure.
+ * Manages SSE connections with paginated gapless Last-Event-ID resume and bounded per-connection backpressure.
  */
 @Component
 public class SseSubscriptionManager {
@@ -48,7 +49,7 @@ public class SseSubscriptionManager {
             NotificationHubService hubService,
             ObjectMapper objectMapper,
             @Value("${notifications.connection.max-buffer-size:64}") int defaultMaxBuffer,
-            @Value("${notifications.connection.backpressure-policy:DROP_OLDEST}") BackpressurePolicy defaultPolicy,
+            @Value("${notifications.connection.backpressure-policy:DISCONNECT_SLOW_CONSUMER}") BackpressurePolicy defaultPolicy,
             @Value("${notifications.connection.replay-max-batch:200}") int replayMaxBatch
     ) {
         this.hubService = hubService;
@@ -67,11 +68,14 @@ public class SseSubscriptionManager {
         BoundedSubscriberBuffer buffer = new BoundedSubscriberBuffer(capacity, policy);
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicBoolean draining = new AtomicBoolean(false);
+        // N2: Hold live drain until paginated replay finishes so Last-Event-ID never jumps over unsent events
+        boolean needsReplay = lastEventId != null && lastEventId >= 0;
+        AtomicBoolean replayCompleted = new AtomicBoolean(!needsReplay);
+        AtomicLong maxReplayedId = new AtomicLong(needsReplay ? lastEventId : 0L);
 
         hubService.incrementSse();
         activeEmitters.add(emitter);
 
-        // 1. Subscribe FIRST so live events during DB replay are buffered (zero gap!)
         final AutoCloseable[] subscriptionHolder = new AutoCloseable[1];
         Runnable cleanup = () -> {
             if (closed.compareAndSet(false, true)) {
@@ -86,6 +90,9 @@ public class SseSubscriptionManager {
         };
 
         Runnable scheduleDrain = () -> {
+            if (!replayCompleted.get()) {
+                return;
+            }
             if (draining.compareAndSet(false, true)) {
                 senderExecutor.execute(() -> {
                     try {
@@ -93,10 +100,13 @@ public class SseSubscriptionManager {
                             NotificationEvent next = buffer.poll();
                             if (next == null) {
                                 draining.set(false);
-                                if (buffer.size() > 0 && draining.compareAndSet(false, true)) {
+                                if (buffer.size() > 0 && replayCompleted.get() && draining.compareAndSet(false, true)) {
                                     continue;
                                 }
                                 break;
+                            }
+                            if (next.sequenceId() <= maxReplayedId.get()) {
+                                continue;
                             }
                             sendSse(emitter, next);
                             hubService.recordDelivered();
@@ -109,6 +119,7 @@ public class SseSubscriptionManager {
             }
         };
 
+        // 1. Subscribe FIRST so live events during DB replay are buffered (zero gap)
         subscriptionHolder[0] = hubService.getTopicBus().subscribe(topic, event -> {
             if (closed.get()) return;
             var outcome = buffer.offer(event);
@@ -120,23 +131,37 @@ public class SseSubscriptionManager {
                 emitter.complete();
                 return;
             }
-            scheduleDrain.run();
+            if (replayCompleted.get()) {
+                scheduleDrain.run();
+            }
         });
 
         emitter.onCompletion(cleanup);
         emitter.onTimeout(() -> { cleanup.run(); emitter.complete(); });
         emitter.onError(e -> cleanup.run());
 
-        // 2. Replay missed events asynchronously if Last-Event-ID was supplied
-        if (lastEventId != null && lastEventId >= 0) {
+        // 2. N1+N2: Paginate replay until reaching the end of persisted events, then enable live drain
+        if (needsReplay) {
             senderExecutor.execute(() -> {
                 try {
-                    List<NotificationEvent> missed = hubService.replayAfter(topic, lastEventId, replayMaxBatch);
-                    for (NotificationEvent ev : missed) {
-                        if (closed.get()) return;
-                        sendSse(emitter, ev);
-                        hubService.recordDelivered();
+                    long cursor = lastEventId;
+                    while (!closed.get()) {
+                        List<NotificationEvent> batch = hubService.replayAfter(topic, cursor, replayMaxBatch);
+                        if (batch.isEmpty()) {
+                            break;
+                        }
+                        for (NotificationEvent ev : batch) {
+                            if (closed.get()) return;
+                            sendSse(emitter, ev);
+                            hubService.recordDelivered();
+                            cursor = ev.sequenceId();
+                            maxReplayedId.set(cursor);
+                        }
+                        if (batch.size() < replayMaxBatch) {
+                            break;
+                        }
                     }
+                    replayCompleted.set(true);
                     scheduleDrain.run();
                 } catch (Exception ex) {
                     cleanup.run();

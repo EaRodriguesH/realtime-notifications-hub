@@ -26,7 +26,7 @@ notifications:
     mode: memory
   connection:
     max-buffer-size: 64
-    backpressure-policy: DROP_OLDEST
+    backpressure-policy: DISCONNECT_SLOW_CONSUMER
     replay-max-batch: 200
 
 management:

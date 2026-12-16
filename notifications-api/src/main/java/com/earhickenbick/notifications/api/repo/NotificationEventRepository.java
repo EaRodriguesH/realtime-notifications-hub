@@ -14,4 +14,18 @@ public interface NotificationEventRepository extends JpaRepository<NotificationE
 
     @Query("SELECT e FROM NotificationEventEntity e WHERE e.topic = :topic AND e.id > :afterId ORDER BY e.id ASC")
     List<NotificationEventEntity> findByTopicAfterId(@Param("topic") String topic, @Param("afterId") long afterId, Pageable pageable);
+
+    @Query("""
+           SELECT e FROM NotificationEventEntity e
+           WHERE e.topic = :topic
+             AND NOT EXISTS (
+               SELECT 1 FROM EventAckEntity a
+               WHERE a.subscriberId = :subscriberId AND a.eventId = e.eventId
+             )
+           ORDER BY e.id ASC
+           """)
+    List<NotificationEventEntity> findUnackedByTopicForSubscriber(
+            @Param("topic") String topic,
+            @Param("subscriberId") String subscriberId,
+            Pageable pageable);
 }

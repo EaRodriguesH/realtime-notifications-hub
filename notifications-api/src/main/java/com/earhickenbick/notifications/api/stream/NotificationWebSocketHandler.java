@@ -23,10 +23,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * WebSocket handler supporting topic subscription, Last-Event-ID replay, client ACK frames,
- * and per-connection bounded buffer backpressure.
+ * WebSocket handler supporting topic subscription, paginated gapless Last-Event-ID replay,
+ * client ACK frames, and per-connection bounded buffer backpressure.
  */
 @Component
 public class NotificationWebSocketHandler extends TextWebSocketHandler {
@@ -57,7 +58,7 @@ public class NotificationWebSocketHandler extends TextWebSocketHandler {
             NotificationHubService hubService,
             ObjectMapper objectMapper,
             @Value("${notifications.connection.max-buffer-size:64}") int defaultMaxBuffer,
-            @Value("${notifications.connection.backpressure-policy:DROP_OLDEST}") BackpressurePolicy defaultPolicy,
+            @Value("${notifications.connection.backpressure-policy:DISCONNECT_SLOW_CONSUMER}") BackpressurePolicy defaultPolicy,
             @Value("${notifications.connection.replay-max-batch:200}") int replayMaxBatch
     ) {
         this.hubService = hubService;
@@ -80,14 +81,25 @@ public class NotificationWebSocketHandler extends TextWebSocketHandler {
         String lastEventIdStr = params.getFirst("lastEventId");
         Long lastEventId = null;
         if (lastEventIdStr != null && !lastEventIdStr.isBlank()) {
-            lastEventId = Long.parseLong(lastEventIdStr);
+            try {
+                lastEventId = Long.parseLong(lastEventIdStr);
+            } catch (NumberFormatException e) {
+                session.close(CloseStatus.BAD_DATA.withReason("Invalid lastEventId"));
+                return;
+            }
         }
 
         BoundedSubscriberBuffer buffer = new BoundedSubscriberBuffer(defaultMaxBuffer, defaultPolicy);
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicBoolean draining = new AtomicBoolean(false);
+        boolean needsReplay = lastEventId != null && lastEventId >= 0;
+        AtomicBoolean replayCompleted = new AtomicBoolean(!needsReplay);
+        AtomicLong maxReplayedId = new AtomicLong(needsReplay ? lastEventId : 0L);
 
         Runnable scheduleDrain = () -> {
+            if (!replayCompleted.get()) {
+                return;
+            }
             if (draining.compareAndSet(false, true)) {
                 senderExecutor.execute(() -> {
                     try {
@@ -95,10 +107,13 @@ public class NotificationWebSocketHandler extends TextWebSocketHandler {
                             NotificationEvent next = buffer.poll();
                             if (next == null) {
                                 draining.set(false);
-                                if (buffer.size() > 0 && draining.compareAndSet(false, true)) {
+                                if (buffer.size() > 0 && replayCompleted.get() && draining.compareAndSet(false, true)) {
                                     continue;
                                 }
                                 break;
+                            }
+                            if (next.sequenceId() <= maxReplayedId.get()) {
+                                continue;
                             }
                             synchronized (session) {
                                 if (session.isOpen()) {
@@ -124,22 +139,36 @@ public class NotificationWebSocketHandler extends TextWebSocketHandler {
                 closeQuietly(session, CloseStatus.POLICY_VIOLATION.withReason("Slow consumer buffer overflow"));
                 return;
             }
-            scheduleDrain.run();
+            if (replayCompleted.get()) {
+                scheduleDrain.run();
+            }
         });
 
         sessions.put(session.getId(), new SessionState(subscriberId, buffer, sub, closed, draining));
         hubService.incrementWs();
 
-        if (lastEventId != null && lastEventId >= 0) {
-            List<NotificationEvent> missed = hubService.replayAfter(topic, lastEventId, replayMaxBatch);
-            for (NotificationEvent ev : missed) {
-                synchronized (session) {
-                    if (session.isOpen()) {
-                        session.sendMessage(new TextMessage(objectMapper.writeValueAsString(ev)));
-                        hubService.recordDelivered();
+        if (needsReplay) {
+            long cursor = lastEventId;
+            while (!closed.get() && session.isOpen()) {
+                List<NotificationEvent> batch = hubService.replayAfter(topic, cursor, replayMaxBatch);
+                if (batch.isEmpty()) {
+                    break;
+                }
+                for (NotificationEvent ev : batch) {
+                    synchronized (session) {
+                        if (session.isOpen()) {
+                            session.sendMessage(new TextMessage(objectMapper.writeValueAsString(ev)));
+                            hubService.recordDelivered();
+                            cursor = ev.sequenceId();
+                            maxReplayedId.set(cursor);
+                        }
                     }
                 }
+                if (batch.size() < replayMaxBatch) {
+                    break;
+                }
             }
+            replayCompleted.set(true);
             scheduleDrain.run();
         }
     }

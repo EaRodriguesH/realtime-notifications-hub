@@ -15,7 +15,7 @@ Hub de **notificações em tempo real** em **Java 21 + Spring Boot 3.5 + Redis P
 
 1. **Retomada sem lacunas (`Last-Event-ID`)**: ao abrir um stream SSE ou WebSocket, o servidor **se inscreve no `TopicBus` primeiro** (bufferizando eventos ao vivo) e só depois consulta o replay no banco (`id > lastEventId`). Assim nenhum evento publicado durante a reconexão se perde entre o banco e o stream ao vivo.
 2. **At-least-once + deduplicação no cliente**: como replay + buffer ao vivo podem sobrepor um evento na fronteira da reconexão, todo evento carrega `eventId` único e `sequenceId` monotônico. O consumidor usa `ClientDeduplicator` (LRU limitado) para garantir processamento idempotente e confirma leitura via `POST /api/v1/events/{eventId}/ack` ou frame WebSocket `{"action":"ack","eventId":"..."}`.
-3. **Backpressure explícito por conexão**: clientes lentos nunca derrubam o servidor por OOM. Cada conexão tem um `BoundedSubscriberBuffer` com capacidade configurável (`max-buffer-size`) e duas políticas: `DROP_OLDEST` (mantém os eventos mais recentes) ou `DISCONNECT_SLOW_CONSUMER` (encerra a conexão lenta para o cliente reconectar com `Last-Event-ID`).
+3. **Backpressure explícito por conexão**: clientes lentos nunca derrubam o servidor por OOM. Cada conexão tem um `BoundedSubscriberBuffer` com capacidade configurável (`max-buffer-size`). A política padrão é **`DISCONNECT_SLOW_CONSUMER`**, preservando a garantia *at-least-once* (o cliente lento é desconectado e reconecta usando `Last-Event-ID` para receber tudo o que perdeu do PostgreSQL). A política `DROP_OLDEST` é opt-in por query param para cenários que priorizam frescor *best-effort* em vez de *at-least-once*.
 4. **Publicação persistida antes do fan-out**: `NotificationHubService.publish()` só publica no `TopicBus` após o `COMMIT` no banco, garantindo que qualquer cliente que reconecte encontre o evento persistido. Suporta `Idempotency-Key` com hash SHA-256 (`409 Conflict` em colisão de payload).
 5. **Fan-out local ou distribuído com Redis Pub/Sub**: testes rodam 100% offline com `notifications.bus.mode=memory` + H2 modo PostgreSQL; no `docker-compose.yml` sobe com PostgreSQL 16 + Redis 7 (`notifications.bus.mode=redis`).
 
@@ -33,8 +33,16 @@ Hub de **notificações em tempo real** em **Java 21 + Spring Boot 3.5 + Redis P
 
 ### 2. Subir a API (H2 + bus em memória)
 
+Em um clone novo, instale primeiro o módulo `notifications-core` no repositório local do Maven:
+
 ```powershell
+.\mvnw.cmd install -DskipTests
 .\mvnw.cmd -pl notifications-api spring-boot:run
+```
+
+```bash
+./mvnw install -DskipTests
+./mvnw -pl notifications-api spring-boot:run
 ```
 
 Ou com **PostgreSQL 16 + Redis 7 via Docker Compose**:
@@ -76,6 +84,7 @@ Real-time **Notifications Hub** built with **Java 21 + Spring Boot 3.5 + Redis P
 
 ```bash
 ./mvnw clean verify
+./mvnw install -DskipTests
 ./mvnw -pl notifications-api spring-boot:run
 ```
 

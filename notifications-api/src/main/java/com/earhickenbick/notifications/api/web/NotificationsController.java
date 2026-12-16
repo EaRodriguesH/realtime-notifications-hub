@@ -6,6 +6,7 @@ import com.earhickenbick.notifications.core.BackpressurePolicy;
 import com.earhickenbick.notifications.core.NotificationEvent;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -29,7 +30,7 @@ public class NotificationsController {
     }
 
     public record PublishRequest(
-            @NotBlank @Size(max = 80) String type,
+            @NotBlank @Pattern(regexp = "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$") String type,
             Map<String, Object> payload
     ) {}
 

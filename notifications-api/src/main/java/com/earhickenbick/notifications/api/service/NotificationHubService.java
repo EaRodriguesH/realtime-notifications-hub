@@ -16,6 +16,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -41,6 +42,7 @@ public class NotificationHubService {
     private final TopicBus topicBus;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate txTemplate;
+    private final TransactionTemplate requiresNewTx;
     private final Clock clock;
 
     private final AtomicLong publishedCount = new AtomicLong();
@@ -67,6 +69,8 @@ public class NotificationHubService {
         this.topicBus = topicBus;
         this.objectMapper = objectMapper;
         this.txTemplate = new TransactionTemplate(txManager);
+        this.requiresNewTx = new TransactionTemplate(txManager);
+        this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.clock = clock;
     }
 
@@ -74,6 +78,7 @@ public class NotificationHubService {
 
     public PublishResult publish(String topic, String type, Map<String, Object> payload, String idempotencyKey) {
         validateTopic(topic);
+        validateEventType(type);
         String payloadJson = toJson(payload == null ? Map.of() : payload);
         String reqHash = sha256(topic + "|" + type + "|" + payloadJson);
 
@@ -134,57 +139,79 @@ public class NotificationHubService {
                 .toList();
     }
 
-    @Transactional
     public Map<String, Object> acknowledge(String subscriberId, String eventId) {
         NotificationEventEntity event = eventRepo.findByEventId(eventId)
                 .orElseThrow(() -> new ApiExceptionHandler.NotFoundException("Event not found: " + eventId));
         Instant now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
 
+        // N5: Race-safe ACK insert in REQUIRES_NEW so concurrent ACKs never mark outer tx rollback-only
         boolean newlyAcked = false;
         if (!ackRepo.existsBySubscriberIdAndEventId(subscriberId, eventId)) {
             try {
-                EventAckEntity ack = new EventAckEntity();
-                ack.setSubscriberId(subscriberId);
-                ack.setEventId(eventId);
-                ack.setAckedAt(now);
-                ackRepo.saveAndFlush(ack);
-                newlyAcked = true;
-            } catch (DataIntegrityViolationException ignored) {
+                newlyAcked = Boolean.TRUE.equals(requiresNewTx.execute(status -> {
+                    EventAckEntity ack = new EventAckEntity();
+                    ack.setSubscriberId(subscriberId);
+                    ack.setEventId(eventId);
+                    ack.setAckedAt(now);
+                    ackRepo.saveAndFlush(ack);
+                    return true;
+                }));
+            } catch (DataIntegrityViolationException duplicate) {
                 newlyAcked = false;
             }
         }
 
-        SubscriberCursorEntity cursor = cursorRepo.findBySubscriberIdAndTopic(subscriberId, event.getTopic())
-                .orElseGet(() -> {
-                    SubscriberCursorEntity c = new SubscriberCursorEntity();
-                    c.setSubscriberId(subscriberId);
-                    c.setTopic(event.getTopic());
-                    c.setLastAckedSequenceId(0L);
-                    c.setUpdatedAt(now);
-                    return c;
-                });
-        if (event.getId() > cursor.getLastAckedSequenceId()) {
-            cursor.setLastAckedSequenceId(event.getId());
-            cursor.setUpdatedAt(now);
-            cursorRepo.saveAndFlush(cursor);
-        }
+        // N5: Race-safe cursor upsert in REQUIRES_NEW with retry on unique constraint race
+        long lastAckedSeq = upsertCursorIdempotently(subscriberId, event.getTopic(), event.getId(), now);
 
         return Map.of(
                 "subscriberId", subscriberId,
                 "eventId", eventId,
                 "sequenceId", event.getId(),
                 "newlyAcked", newlyAcked,
-                "lastAckedSequenceId", cursor.getLastAckedSequenceId()
+                "lastAckedSequenceId", lastAckedSeq
         );
+    }
+
+    private long upsertCursorIdempotently(String subscriberId, String topic, long sequenceId, Instant now) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                Long result = requiresNewTx.execute(status -> {
+                    SubscriberCursorEntity cursor = cursorRepo.findBySubscriberIdAndTopic(subscriberId, topic)
+                            .orElseGet(() -> {
+                                SubscriberCursorEntity c = new SubscriberCursorEntity();
+                                c.setSubscriberId(subscriberId);
+                                c.setTopic(topic);
+                                c.setLastAckedSequenceId(0L);
+                                c.setUpdatedAt(now);
+                                return c;
+                            });
+                    if (sequenceId > cursor.getLastAckedSequenceId()) {
+                        cursor.setLastAckedSequenceId(sequenceId);
+                        cursor.setUpdatedAt(now);
+                        cursorRepo.saveAndFlush(cursor);
+                    }
+                    return cursor.getLastAckedSequenceId();
+                });
+                return result == null ? sequenceId : result;
+            } catch (DataIntegrityViolationException race) {
+                // Concurrent first insert on (subscriber_id, topic); retry update on next iteration
+            }
+        }
+        return cursorRepo.findBySubscriberIdAndTopic(subscriberId, topic)
+                .map(SubscriberCursorEntity::getLastAckedSequenceId)
+                .orElse(sequenceId);
     }
 
     @Transactional(readOnly = true)
     public List<NotificationEvent> getUndelivered(String subscriberId, String topic, int limit) {
         validateTopic(topic);
-        long cursor = cursorRepo.findBySubscriberIdAndTopic(subscriberId, topic)
-                .map(SubscriberCursorEntity::getLastAckedSequenceId)
-                .orElse(0L);
-        return replayAfter(topic, cursor, limit);
+        int bounded = Math.max(1, Math.min(limit, 500));
+        // N6: Compute undelivered from actual per-event ACKs so ACKing event #2 never hides un-acked event #1
+        return eventRepo.findUnackedByTopicForSubscriber(topic, subscriberId, PageRequest.of(0, bounded))
+                .stream()
+                .map(this::toDomain)
+                .toList();
     }
 
     public TopicBus getTopicBus() {
@@ -226,6 +253,12 @@ public class NotificationHubService {
     public static void validateTopic(String topic) {
         if (topic == null || !topic.matches("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$")) {
             throw new ApiExceptionHandler.BadRequestException("Invalid topic name: " + topic);
+        }
+    }
+
+    public static void validateEventType(String type) {
+        if (type == null || !type.matches("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")) {
+            throw new ApiExceptionHandler.BadRequestException("Invalid event type: must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$");
         }
     }
 

@@ -219,4 +219,83 @@ class NotificationsHubIntegrationTest {
         assertThat(stats.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(((Number) stats.getBody().get("publishedCount")).longValue()).isGreaterThanOrEqualTo(41L);
     }
+
+    @Test
+    void qaRegressionPaginatedReplayNewlineTypeConcurrentAcksAndPerEventUndelivered() throws Exception {
+        // N3: type with newline rejected with 400
+        ResponseEntity<ProblemDetail> badType = rest.postForEntity("/api/v1/topics/qa-valid/events",
+                new NotificationsController.PublishRequest("BAD\nEVENT", Map.of("x", 1)), ProblemDetail.class);
+        assertThat(badType.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        // N1: Paginated SSE replay delivers ALL 250 persisted events (exceeds single batch size 200)
+        String bigTopic = "qa-big-replay";
+        for (int i = 0; i < 250; i++) {
+            var res = rest.postForEntity("/api/v1/topics/" + bigTopic + "/events",
+                    new NotificationsController.PublishRequest("ITEM", Map.of("i", i)),
+                    NotificationHubService.PublishResult.class);
+            assertThat(res.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        }
+
+        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        HttpRequest sseReq = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/topics/" + bigTopic + "/stream"))
+                .header("Accept", "text/event-stream")
+                .header("Last-Event-ID", "0")
+                .GET()
+                .build();
+        HttpResponse<java.io.InputStream> response = client.send(sseReq, HttpResponse.BodyHandlers.ofInputStream());
+        assertThat(response.statusCode()).isEqualTo(200);
+
+        List<Long> replayed = new CopyOnWriteArrayList<>();
+        CountDownLatch gotAll250 = new CountDownLatch(250);
+        ExecutorService readerPool = Executors.newSingleThreadExecutor();
+        Future<?> reader = readerPool.submit(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith("data:")) {
+                        NotificationEvent ev = objectMapper.readValue(line.substring(5).trim(), NotificationEvent.class);
+                        replayed.add(ev.sequenceId());
+                        gotAll250.countDown();
+                        if (replayed.size() >= 250) break;
+                    }
+                }
+            } catch (Exception ignored) {}
+        });
+        assertThat(gotAll250.await(10, TimeUnit.SECONDS)).isTrue();
+        response.body().close();
+        reader.cancel(true);
+        readerPool.shutdownNow();
+        client.shutdownNow();
+        assertThat(replayed).hasSize(250);
+
+        // N6: ACKing event #2 leaves un-acked event #1 in undelivered
+        String ackTopic = "qa-ack-order";
+        var ev1 = rest.postForEntity("/api/v1/topics/" + ackTopic + "/events",
+                new NotificationsController.PublishRequest("STEP", Map.of("n", 1)),
+                NotificationHubService.PublishResult.class).getBody().event();
+        var ev2 = rest.postForEntity("/api/v1/topics/" + ackTopic + "/events",
+                new NotificationsController.PublishRequest("STEP", Map.of("n", 2)),
+                NotificationHubService.PublishResult.class).getBody().event();
+
+        // N5: 20 concurrent ACKs on ev2 -> all 200 OK, ZERO 500s
+        ExecutorService ackPool = Executors.newFixedThreadPool(20);
+        CountDownLatch ackGate = new CountDownLatch(1);
+        List<Future<HttpStatusCode>> ackFuts = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            ackFuts.add(ackPool.submit(() -> {
+                ackGate.await();
+                return rest.postForEntity("/api/v1/events/" + ev2.eventId() + "/ack",
+                        new NotificationsController.AckRequest("sub-qa-1"), Map.class).getStatusCode();
+            }));
+        }
+        ackGate.countDown();
+        for (Future<HttpStatusCode> f : ackFuts) {
+            assertThat(f.get(10, TimeUnit.SECONDS)).isEqualTo(HttpStatus.OK);
+        }
+        ackPool.shutdown();
+
+        NotificationEvent[] remaining = rest.getForObject(
+                "/api/v1/subscribers/sub-qa-1/undelivered?topic=" + ackTopic, NotificationEvent[].class);
+        assertThat(remaining).extracting(NotificationEvent::eventId).containsExactly(ev1.eventId());
+    }
 }
