@@ -297,5 +297,57 @@ class NotificationsHubIntegrationTest {
         NotificationEvent[] remaining = rest.getForObject(
                 "/api/v1/subscribers/sub-qa-1/undelivered?topic=" + ackTopic, NotificationEvent[].class);
         assertThat(remaining).extracting(NotificationEvent::eventId).containsExactly(ev1.eventId());
+
+        // N2: Parallel publishers during SSE reconnect with Last-Event-ID lose ZERO events
+        String raceTopic = "qa-n2-race";
+        int totalEvents = 60;
+        ExecutorService pubPool = Executors.newFixedThreadPool(6);
+        List<Future<?>> pubFuts = new ArrayList<>();
+        for (int i = 0; i < totalEvents; i++) {
+            final int idx = i;
+            pubFuts.add(pubPool.submit(() -> {
+                var r = rest.postForEntity("/api/v1/topics/" + raceTopic + "/events",
+                        new NotificationsController.PublishRequest("RACE_EVT", Map.of("idx", idx)),
+                        NotificationHubService.PublishResult.class);
+                assertThat(r.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+            }));
+        }
+
+        // Open SSE stream mid-flight with Last-Event-ID: 0 and verify ALL 60 unique events arrive
+        HttpClient n2Client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        HttpRequest n2Req = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/topics/" + raceTopic + "/stream"))
+                .header("Accept", "text/event-stream")
+                .header("Last-Event-ID", "0")
+                .GET()
+                .build();
+        HttpResponse<java.io.InputStream> n2Resp = n2Client.send(n2Req, HttpResponse.BodyHandlers.ofInputStream());
+        Set<String> uniqueIds = ConcurrentHashMap.newKeySet();
+        CountDownLatch gotAll60 = new CountDownLatch(totalEvents);
+        ExecutorService n2Reader = Executors.newSingleThreadExecutor();
+        Future<?> n2ReaderFut = n2Reader.submit(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(n2Resp.body(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith("data:")) {
+                        NotificationEvent ev = objectMapper.readValue(line.substring(5).trim(), NotificationEvent.class);
+                        if (uniqueIds.add(ev.eventId())) {
+                            gotAll60.countDown();
+                        }
+                        if (uniqueIds.size() >= totalEvents) break;
+                    }
+                }
+            } catch (Exception ignored) {}
+        });
+
+        for (Future<?> f : pubFuts) {
+            f.get(15, TimeUnit.SECONDS);
+        }
+        pubPool.shutdown();
+        assertThat(gotAll60.await(10, TimeUnit.SECONDS)).isTrue();
+        n2Resp.body().close();
+        n2ReaderFut.cancel(true);
+        n2Reader.shutdownNow();
+        n2Client.shutdownNow();
+        assertThat(uniqueIds).hasSize(totalEvents);
     }
 }

@@ -31,9 +31,13 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Service
 public class NotificationHubService {
+
+    private static final int TOPIC_LOCK_STRIPES = 256;
+    private final ReentrantLock[] topicLocks = new ReentrantLock[TOPIC_LOCK_STRIPES];
 
     private final NotificationEventRepository eventRepo;
     private final SubscriberCursorRepository cursorRepo;
@@ -72,6 +76,9 @@ public class NotificationHubService {
         this.requiresNewTx = new TransactionTemplate(txManager);
         this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.clock = clock;
+        for (int i = 0; i < TOPIC_LOCK_STRIPES; i++) {
+            this.topicLocks[i] = new ReentrantLock();
+        }
     }
 
     public record PublishResult(NotificationEvent event, boolean replayed) {}
@@ -89,44 +96,58 @@ public class NotificationHubService {
             }
         }
 
-        PublishResult result;
+        // N2: Serialize DB commit + bus fan-out per topic so sequenceId is strictly monotonic in commit order
+        ReentrantLock topicLock = topicLocks[Math.floorMod(topic.hashCode(), TOPIC_LOCK_STRIPES)];
+        topicLock.lock();
         try {
-            result = txTemplate.execute(status -> {
-                Instant now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
-                NotificationEventEntity entity = new NotificationEventEntity();
-                entity.setEventId("evt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 18));
-                entity.setTopic(topic);
-                entity.setEventType(type);
-                entity.setPayloadJson(payloadJson);
-                entity.setCreatedAt(now);
-                entity = eventRepo.saveAndFlush(entity);
-
-                if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-                    PublishIdempotencyEntity idem = new PublishIdempotencyEntity();
-                    idem.setIdemKey(idempotencyKey.trim());
-                    idem.setRequestHash(reqHash);
-                    idem.setEventId(entity.getEventId());
-                    idem.setSequenceId(entity.getId());
-                    idem.setCreatedAt(now);
-                    idempotencyRepo.saveAndFlush(idem);
-                }
-                return new PublishResult(toDomain(entity), false);
-            });
-        } catch (DataIntegrityViolationException race) {
             if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-                PublishIdempotencyEntity winner = idempotencyRepo.findByIdemKey(idempotencyKey.trim())
-                        .orElseThrow(() -> race);
-                return handleReplay(winner, reqHash);
+                PublishIdempotencyEntity existing = idempotencyRepo.findByIdemKey(idempotencyKey.trim()).orElse(null);
+                if (existing != null) {
+                    return handleReplay(existing, reqHash);
+                }
             }
-            throw race;
-        }
 
-        // Fan-out ONLY after DB transaction commits so reconnecting clients can always replay it
-        if (result != null && !result.replayed()) {
-            publishedCount.incrementAndGet();
-            topicBus.publish(result.event());
+            PublishResult result;
+            try {
+                result = txTemplate.execute(status -> {
+                    Instant now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+                    NotificationEventEntity entity = new NotificationEventEntity();
+                    entity.setEventId("evt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 18));
+                    entity.setTopic(topic);
+                    entity.setEventType(type);
+                    entity.setPayloadJson(payloadJson);
+                    entity.setCreatedAt(now);
+                    entity = eventRepo.saveAndFlush(entity);
+
+                    if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+                        PublishIdempotencyEntity idem = new PublishIdempotencyEntity();
+                        idem.setIdemKey(idempotencyKey.trim());
+                        idem.setRequestHash(reqHash);
+                        idem.setEventId(entity.getEventId());
+                        idem.setSequenceId(entity.getId());
+                        idem.setCreatedAt(now);
+                        idempotencyRepo.saveAndFlush(idem);
+                    }
+                    return new PublishResult(toDomain(entity), false);
+                });
+            } catch (DataIntegrityViolationException race) {
+                if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+                    PublishIdempotencyEntity winner = idempotencyRepo.findByIdemKey(idempotencyKey.trim())
+                            .orElseThrow(() -> race);
+                    return handleReplay(winner, reqHash);
+                }
+                throw race;
+            }
+
+            // Fan-out ONLY after DB transaction commits (still inside per-topic lock so order matches DB sequence)
+            if (result != null && !result.replayed()) {
+                publishedCount.incrementAndGet();
+                topicBus.publish(result.event());
+            }
+            return result;
+        } finally {
+            topicLock.unlock();
         }
-        return result;
     }
 
     @Transactional(readOnly = true)

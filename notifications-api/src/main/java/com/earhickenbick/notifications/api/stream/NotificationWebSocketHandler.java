@@ -94,7 +94,7 @@ public class NotificationWebSocketHandler extends TextWebSocketHandler {
         AtomicBoolean draining = new AtomicBoolean(false);
         boolean needsReplay = lastEventId != null && lastEventId >= 0;
         AtomicBoolean replayCompleted = new AtomicBoolean(!needsReplay);
-        AtomicLong maxReplayedId = new AtomicLong(needsReplay ? lastEventId : 0L);
+        java.util.Set<Long> replayedIds = ConcurrentHashMap.newKeySet();
 
         Runnable scheduleDrain = () -> {
             if (!replayCompleted.get()) {
@@ -112,7 +112,7 @@ public class NotificationWebSocketHandler extends TextWebSocketHandler {
                                 }
                                 break;
                             }
-                            if (next.sequenceId() <= maxReplayedId.get()) {
+                            if (replayedIds.remove(next.sequenceId())) {
                                 continue;
                             }
                             synchronized (session) {
@@ -160,7 +160,7 @@ public class NotificationWebSocketHandler extends TextWebSocketHandler {
                             session.sendMessage(new TextMessage(objectMapper.writeValueAsString(ev)));
                             hubService.recordDelivered();
                             cursor = ev.sequenceId();
-                            maxReplayedId.set(cursor);
+                            replayedIds.add(cursor);
                         }
                     }
                 }

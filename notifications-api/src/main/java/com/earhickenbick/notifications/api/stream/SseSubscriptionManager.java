@@ -68,10 +68,10 @@ public class SseSubscriptionManager {
         BoundedSubscriberBuffer buffer = new BoundedSubscriberBuffer(capacity, policy);
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicBoolean draining = new AtomicBoolean(false);
-        // N2: Hold live drain until paginated replay finishes so Last-Event-ID never jumps over unsent events
+        // N2: Hold live drain until paginated replay finishes, and skip ONLY exact IDs actually sent during replay
         boolean needsReplay = lastEventId != null && lastEventId >= 0;
         AtomicBoolean replayCompleted = new AtomicBoolean(!needsReplay);
-        AtomicLong maxReplayedId = new AtomicLong(needsReplay ? lastEventId : 0L);
+        Set<Long> replayedIds = ConcurrentHashMap.newKeySet();
 
         hubService.incrementSse();
         activeEmitters.add(emitter);
@@ -105,7 +105,7 @@ public class SseSubscriptionManager {
                                 }
                                 break;
                             }
-                            if (next.sequenceId() <= maxReplayedId.get()) {
+                            if (replayedIds.remove(next.sequenceId())) {
                                 continue;
                             }
                             sendSse(emitter, next);
@@ -155,7 +155,7 @@ public class SseSubscriptionManager {
                             sendSse(emitter, ev);
                             hubService.recordDelivered();
                             cursor = ev.sequenceId();
-                            maxReplayedId.set(cursor);
+                            replayedIds.add(cursor);
                         }
                         if (batch.size() < replayMaxBatch) {
                             break;
